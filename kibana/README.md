@@ -30,13 +30,14 @@ kb --init        # 交互式输入地址/数据视图/账号/密码，回车保�
 ## 用法
 
 ```bash
-kb                          # 交互菜单：选环境 → KQL → 时间窗 → 展示 → 回车刷新
+kb                          # 交互菜单：选环境 → 选服务(可模糊过滤/回车跳过) → 关键字 → 时间窗 → 展示
 kb dev login_log --last 1h  # 单次查询：最近1小时含 login_log
 kb dev "app:xxx AND error" --last 7d --limit 50
 kb dev error --json | jq .  # JSONL 输出接管道；空结果提示走 stderr，stdout 纯净
 ```
 
 - 查询语法：Lucene `query_string`（关键字、`字段:值`、`AND/OR`），非 KQL
+- 菜单选服务：列出最近 24h 有日志的服务（按日志量排序），输过滤词缩小范围、输序号选中、直接回车不限服务；选中后查询自动带 `app:"服务名"`，循环内 `回车=刷新 / a=换服务 / n=新条件 / q=退出`
 - 时间窗：`15m` / `2h` / `7d`，默认 15m
 - 默认按 `@timestamp` 倒序，返回前 N 条（`--limit`，默认 200）
 

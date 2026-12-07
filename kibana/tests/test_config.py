@@ -29,6 +29,15 @@ class TestConfig(unittest.TestCase):
         mode = stat.S_IMODE(os.stat(self.cfg_path).st_mode)
         self.assertEqual(mode, 0o600)
 
+    def test_load_config_bad_json(self):
+        """config.json 手编出语法错 → SystemExit 提示行号与 --init, 不裸 traceback"""
+        bad = os.path.join(self.tmp, "bad.json")
+        with open(bad, "w", encoding="utf-8") as f:
+            f.write('{"dev": {"kibana": "https://x",}}')  # 多逗号, 语法错
+        with self.assertRaises(SystemExit) as ctx:
+            kibana.load_config(bad)
+        self.assertIn("--init", str(ctx.exception))
+
     def test_require_env_missing_field(self):
         """字段为空时提示 --init 引导"""
         cfg = {"prod": {"kibana": "", "dataView": ""}}

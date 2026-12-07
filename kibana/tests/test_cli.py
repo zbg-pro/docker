@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import kibana
@@ -157,6 +158,60 @@ class TestCli(unittest.TestCase):
             self.assertIn("parsing_exception", str(ctx.exception))
             self.assertIn("F12", str(ctx.exception))
             self.assertNotIn("无匹配日志", out.getvalue())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            kibana.CONFIG_PATH = self._orig_cfg
+
+    def test_setup_env_config_writes_title(self):
+        """引导选择数据视图后写回的必须是 title(索引模式), 不是 UUID(复审 Critical)"""
+        import io
+        import contextlib
+        import threading
+        from http.server import BaseHTTPRequestHandler as B, HTTPServer
+
+        class MockDv(B):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path == "/api/data_views":
+                    body = json.dumps({"data_view": [
+                        {"id": "uuid-xyz", "title": "logs-*"}]}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path == "/api/features":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", 0) or 0)
+                self.rfile.read(n) if n else None
+                self.send_response(200)
+                self.send_header("Set-Cookie", "security/sid=mock_sid")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        srv = HTTPServer(("127.0.0.1", 0), MockDv)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self._orig_cfg = kibana.CONFIG_PATH
+        kibana.CONFIG_PATH = os.path.join(self.tmp, "config.json")
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            cfg = {"prod": {"kibana": base, "dataView": "",
+                            "username": "u", "password": "p"}}
+            kibana.save_config(kibana.CONFIG_PATH, cfg)
+            with contextlib.redirect_stdout(io.StringIO()):
+                with unittest.mock.patch("builtins.input",
+                                         side_effect=lambda *a: "1"):
+                    ecfg = kibana.setup_env_config(cfg, "prod")
+            self.assertEqual(ecfg["dataView"], "logs-*")  # title 而非 uuid
         finally:
             srv.shutdown()
             srv.server_close()

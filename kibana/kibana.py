@@ -45,8 +45,13 @@ def load_config(path: str) -> dict:
     """读取配置; 文件不存在返回空 dict (由 require_env 统一引导 --init)"""
     if not os.path.exists(path):
         return {}
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except json.JSONDecodeError as e:
+        raise SystemExit(
+            f"✗ {path} JSON 解析失败 (行 {e.lineno} 列 {e.colno}): {e.msg}\n"
+            f"  手编配置易出语法错: 修正该文件, 或删除后重跑 --init 重新引导")
 
 
 def save_config(path: str, cfg: dict) -> None:
@@ -225,6 +230,88 @@ def parse_hits(data: dict) -> list:
     return rows
 
 
+def build_apps_body(data_view: str, window_ms: int, size: int = 200) -> dict:
+    """服务列表聚合请求体: app 字段 terms 聚合, 窗口固定(求全)不跟随查询时间窗"""
+    to_ms = int(time.time() * 1000)
+    return {
+        "params": {
+            "index": data_view,
+            "body": {
+                "size": 0,
+                "query": {"bool": {"filter": [{"range": {"@timestamp": {
+                    "gte": to_ms - window_ms, "lte": to_ms,
+                    "format": "epoch_millis"}}}]}},
+                "aggs": {"apps": {"terms": {"field": "app.keyword",
+                                            "size": size}}},
+            },
+        },
+    }
+
+
+def parse_apps(data: dict, flt: str = "") -> list:
+    """聚合响应 → (app, 日志量) 列表, 降序; flt 本地模糊过滤, 大小写不敏感"""
+    buckets = data.get("rawResponse", {}).get(
+        "aggregations", {}).get("apps", {}).get("buckets", [])
+    apps = [(b.get("key", ""), b.get("doc_count", 0)) for b in buckets
+            if b.get("key")]
+    if flt:
+        low = flt.lower()
+        apps = [(a, c) for a, c in apps if low in a.lower()]
+    return apps
+
+
+def list_apps(base: str, cookie: str, data_view: str, window_ms: int,
+              flt: str = "", size: int = 200) -> list:
+    """时间窗内 app 字段 terms 聚合 → (app, 日志量) 列表, 降序
+
+    build_apps_body + parse_apps 的组合便捷入口(测试/脚本用);
+    菜单走 request_with_relogin 时分开用底层两块。
+    """
+    body = build_apps_body(data_view, window_ms, size)
+    status, data, _ = kbn_request(base, SEARCH_PATH, cookie=cookie, body=body)
+    if status != 200:
+        detail = json.dumps(data, ensure_ascii=False)[:200] if data else ""
+        raise SystemExit(f"✗ 服务列表聚合失败 (HTTP {status}) {detail}")
+    return parse_apps(data, flt)
+
+
+def pick_app(fetch) -> str:
+    """服务选择: 列表(前20) → 序号选中或过滤词缩小; 回车=不限定服务
+
+    fetch: 无参函数, 返回 (app, 日志量) 列表(菜单注入, 便于走 401 重登与测试)。
+    """
+    apps = fetch()
+    if not apps:
+        print("  24h 内无活跃服务, 跳过服务选择")
+        return ""
+    while True:
+        show = apps[:20]
+        for i, (app, cnt) in enumerate(show, 1):
+            print(f"  {i:>2}. {app:<40} {cnt:>12,} 条")
+        if len(apps) > 20:
+            print(f"  ...共 {len(apps)} 个, 输过滤词缩小范围")
+        pick = ask("服务序号或过滤词(回车=不限定服务): ", "")
+        if pick is None or pick == "":
+            return ""
+        if pick.isdigit() and 0 < int(pick) <= len(show):
+            return show[int(pick) - 1][0]
+        low = pick.lower()
+        apps = [(a, c) for a, c in apps if low in a.lower()]
+        if not apps:
+            print("  过滤后无匹配, 重置列表")
+            apps = fetch()
+
+
+def build_query_string(app: str, keyword: str) -> str:
+    """选中服务与关键字组合成 query_string 语句; app 用短语引号防分词"""
+    parts = []
+    if app:
+        parts.append(f'app:"{app}"')
+    if keyword:
+        parts.append(keyword)
+    return " AND ".join(parts)
+
+
 def list_data_views(base: str, cookie: str) -> list:
     """GET /api/data_views → (id, title) 列表, prod 环境首次配置引导用"""
     status, data, _ = kbn_request(base, "/api/data_views", cookie=cookie)
@@ -332,7 +419,7 @@ def setup_env_config(cfg: dict, env: str) -> dict:
             print(f"  {i}. {title}  ({vid})")
         pick = ask("选择数据视图序号: ")
         idx = int(pick) - 1 if pick.isdigit() and 0 < int(pick) <= len(views) else 0
-        ecfg["dataView"] = views[idx][0] if views else ""
+        ecfg["dataView"] = views[idx][1] if views else ""  # title 非 UUID: UUID 会 0 分片
         changed = True
     if changed:
         save_config(CONFIG_PATH, cfg)
@@ -369,7 +456,7 @@ def run_query(argv: list) -> int:
 
 
 def menu_loop() -> int:
-    """交互菜单: 选环境 → 补配置 → 输查询语句/时间窗 → 展示 → 回车刷新/q退出"""
+    """交互菜单: 选环境 → 选服务 → 关键字/时间窗 → 展示 → 回车刷新/a换服务/n新条件/q退出"""
     cfg = load_config(CONFIG_PATH)
     if not cfg:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
@@ -382,29 +469,52 @@ def menu_loop() -> int:
     idx = int(pick) - 1 if pick.isdigit() and 0 < int(pick) <= len(envs) else 0
     env = envs[idx]
     ecfg = setup_env_config(cfg, env)
-    while True:
-        print(f"{C.BOLD}—— {env} · {ecfg['kibana']} ——{C.RESET}")
-        kql = ask("查询关键字(Lucene语法, 可空): ", "")
-        last = ask("时间窗[15m]: ", "15m")
-        window = parse_last(last)
-        to_ms = int(time.time() * 1000)
-        body = build_search_body(kql, to_ms - window, to_ms, 200,
-                                 ecfg["dataView"])
+
+    def fetch_apps():
+        body = build_apps_body(ecfg["dataView"], 24 * 3600 * 1000)
         fn = lambda ck: kbn_request(ecfg["kibana"], SEARCH_PATH,
                                     cookie=ck, body=body)[:2]
+        status, data = request_with_relogin(fn, env, ecfg)
+        if status != 200:
+            raise SystemExit(f"✗ 服务列表聚合失败 (HTTP {status})")
+        return parse_apps(data)
+
+    app = None  # None=尚未选, ""=不限定服务
+    kql = None  # None=尚未问过
+    last = None
+    while True:
+        if app is None:
+            app = pick_app(fetch_apps)
+        if kql is None:
+            kql = ask("查询关键字(可空): ", "")
+            last = ask("时间窗[15m]: ", "15m")
         try:
+            window = parse_last(last)  # 非法值提示重输, 不炸出菜单
+            qs = build_query_string(app, kql)
+            to_ms = int(time.time() * 1000)
+            body = build_search_body(qs, to_ms - window, to_ms, 200,
+                                     ecfg["dataView"])
+            fn = lambda ck: kbn_request(ecfg["kibana"], SEARCH_PATH,
+                                        cookie=ck, body=body)[:2]
             status, data = request_with_relogin(fn, env, ecfg)
             if status != 200:
                 detail = json.dumps(data, ensure_ascii=False)[:300] if data else ""
                 raise SystemExit(
                     f"✗ 查询失败 (HTTP {status}) {detail}\n"
                     f"  若为 parsing_exception/版本漂移: 按 F12 抓包核对搜索层常量")
+            print(f"{C.BOLD}—— {env} · {app or '不限服务'} · "
+                  f"[{kql or '全部日志'}] · {last} ——{C.RESET}")
             print(fmt_rows(parse_hits(data), highlight=kql))
         except SystemExit as e:
             print(e)
-        act = ask("回车=重新查询 / n=新条件 / q=退出: ", "")
+        act = ask("回车=刷新 / a=换服务 / n=新条件 / q=退出: ", "")
         if act is None or act == "q":
             return 0
+        if act == "a":
+            app = None
+        elif act == "n":
+            kql = ask("查询关键字(可空): ", kql)
+            last = ask("时间窗[15m]: ", last)
 
 
 def main(argv: list) -> int:
