@@ -140,5 +140,71 @@ def request_with_relogin(fn, env: str, cfg: dict) -> tuple:
     return status, data
 
 
+# ---------- 搜索层 ----------
+# ⚠ 校准点: /internal/search 的 payload 随 Kibana 版本有差异。
+# 下方结构为 Kibana 8.x 骨架假设, Task 6 冒烟时按浏览器 F12 抓包的真实请求调整,
+# 同步修改 tests/test_search.py::test_build_search_body 的结构断言。
+SEARCH_PATH = "/internal/search"
+
+
+def parse_last(s: str) -> int:
+    """时间窗语法 15m/2h/7d → 毫秒数; 空串回退 15m; 非法格式报错"""
+    if not s:
+        return 15 * 60 * 1000
+    import re as _re
+    m = _re.fullmatch(r"(\d+)([mhd])", s.strip())
+    if not m:
+        raise SystemExit(f"✗ 时间窗格式非法: '{s}', 支持 15m/2h/7d")
+    unit_ms = {"m": 60 * 1000, "h": 3600 * 1000, "d": 86400 * 1000}
+    return int(m.group(1)) * unit_ms[m.group(2)]
+
+
+def build_search_body(query: str, from_ms: int, to_ms: int, limit: int,
+                      data_view_id: str) -> dict:
+    """组装 /internal/search 请求体 (结构契约见 tests/test_search.py)"""
+    return {
+        "params": {
+            "index": data_view_id,
+            "body": {
+                "size": limit,
+                "query": {"language": "kuery", "query": query or ""},
+                "sort": [{"@timestamp": {"order": "desc"}}],
+                "range": {"@timestamp": {"gte": from_ms, "lte": to_ms}},
+            },
+        },
+    }
+
+
+def _first(v):
+    """Kibana 字段值可能是数组取首个, 也可能是裸值"""
+    if isinstance(v, list):
+        return v[0] if v else ""
+    return v
+
+
+def parse_hits(data: dict) -> list:
+    """搜索响应 → row 列表 (键: ts/service/level/message), 字段缺失返回空串"""
+    hits = data.get("hits", {}).get("hits", []) if isinstance(data, dict) else []
+    rows = []
+    for h in hits:
+        f = h.get("fields") or h.get("_source") or {}
+        msg = _first(f.get("message")) or _first(f.get("json.message")) or ""
+        rows.append({
+            "ts": str(_first(f.get("@timestamp")) or ""),
+            "service": str(_first(f.get("kubernetes.pod.name")) or ""),
+            "level": str(_first(f.get("log.level")) or ""),
+            "message": str(msg),
+        })
+    return rows
+
+
+def list_data_views(base: str, cookie: str) -> list:
+    """GET /api/data_views → (id, title) 列表, prod 环境首次配置引导用"""
+    status, data, _ = kbn_request(base, "/api/data_views", cookie=cookie)
+    if status != 200:
+        raise SystemExit(f"✗ 获取数据视图失败 (HTTP {status})")
+    return [(v.get("id", ""), v.get("title", "")) for v in data.get("dataView", [])]
+
+
 if __name__ == "__main__":
     print("CLI 入口待 Task 5 实现")  # 占位
