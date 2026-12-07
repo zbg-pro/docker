@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """kibana-cli —— Kibana 日志查询命令行工具（纯只读）
 
-用法: python3 kibana.py [环境] [KQL查询] [--last 15m] [--limit 200] [--json] [--init]
+用法: python3 kibana.py [环境] [查询语句] [--last 15m] [--limit 200] [--json] [--init]
 依赖: Python3 标准库 (零第三方依赖)
 设计: docs/2026-12-07-kibana-cli-design.md
 """
@@ -72,10 +72,10 @@ def require_env(cfg: dict, env: str) -> dict:
 # ---------- HTTP 层 ----------
 
 def kbn_request(base: str, path: str, cookie: str = None, body: dict = None,
-                timeout: int = 10) -> tuple:
+                timeout: int = 3) -> tuple:
     """单次 Kibana 请求, 返回 (状态码, JSON体或{}, 本次响应Set-Cookie)
 
-    HTTP 4xx/5xx 返回状态码不抛错; 网络不可达转 SystemExit 明确提示。
+    4xx/5xx 返回状态码并尽力携带响应体; 网络不可达/超时/非JSON 200 转明确 SystemExit。
     """
     url = base.rstrip("/") + path
     data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -90,10 +90,20 @@ def kbn_request(base: str, path: str, cookie: str = None, body: dict = None,
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
-            parsed = json.loads(raw) if raw else {}
+            try:
+                parsed = json.loads(raw) if raw else {}
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                snippet = raw[:200].decode(errors="replace")
+                raise SystemExit(
+                    f"✗ {path} 返回非 JSON 内容 (可能网关/代理拦截), 前 200 字符: {snippet}")
             return resp.status, parsed, resp.headers.get("Set-Cookie")
-    except urllib.error.HTTPError as e:  # 401/403 等, 读 body 尽力而为
-        return e.code, {}, None
+    except urllib.error.HTTPError as e:
+        raw = e.read()  # 错误响应体常含 parsing_exception 等关键线索
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            parsed = {"raw": raw[:300].decode(errors="replace")}
+        return e.code, parsed, None
     except (urllib.error.URLError, socket.timeout, OSError) as e:
         reason = getattr(e, "reason", e)
         raise SystemExit(f"✗ 无法连接 {base}, 请检查网络/VPN ({reason})")
@@ -271,12 +281,12 @@ def ask(prompt, default=None):
 
 
 def parse_args(argv: list) -> argparse.Namespace:
-    """命令行解析; KQL 多词需引号包裹 (位置参数限制)"""
+    """命令行解析; 查询语句为 Lucene query_string 语法, 多词需引号包裹 (位置参数限制)"""
     p = argparse.ArgumentParser(
         prog="kibana.py",
         description="Kibana 日志查询命令行工具 (纯只读)。无参数进交互菜单。")
     p.add_argument("env", nargs="?", help="环境名: dev / prod (见 config.json)")
-    p.add_argument("query", nargs="?", help="KQL 查询语句, 可空表示全部")
+    p.add_argument("query", nargs="?", help="查询语句(Lucene语法: 关键字 / 字段:值 / AND OR), 可空表示全部")
     p.add_argument("--last", default="15m", help="时间窗: 15m/2h/7d, 默认 15m")
     p.add_argument("--limit", type=int, default=200, help="返回条数, 默认 200")
     p.add_argument("--json", action="store_true", help="JSONL 输出便于管道")
@@ -340,7 +350,13 @@ def run_query(argv: list) -> int:
                              args.limit, ecfg["dataView"])
     fn = lambda ck: kbn_request(ecfg["kibana"], SEARCH_PATH,
                                 cookie=ck, body=body)[:2]
-    _, data = request_with_relogin(fn, args.env, ecfg)
+    status, data = request_with_relogin(fn, args.env, ecfg)
+    if status != 200:
+        detail = json.dumps(data, ensure_ascii=False)[:300] if data else ""
+        raise SystemExit(
+            f"✗ 查询失败 (HTTP {status}) {detail}\n"
+            f"  若为 parsing_exception/版本漂移: 按浏览器 F12 抓包核对 "
+            f"kibana.py 搜索层 SEARCH 常量与 tests/test_search.py 契约")
     rows = parse_hits(data)
     if args.json:
         if rows:
@@ -353,7 +369,7 @@ def run_query(argv: list) -> int:
 
 
 def menu_loop() -> int:
-    """交互菜单: 选环境 → 补配置 → 输KQL/时间窗 → 展示 → 回车刷新/q退出"""
+    """交互菜单: 选环境 → 补配置 → 输查询语句/时间窗 → 展示 → 回车刷新/q退出"""
     cfg = load_config(CONFIG_PATH)
     if not cfg:
         cfg = copy.deepcopy(DEFAULT_CONFIG)
@@ -368,7 +384,7 @@ def menu_loop() -> int:
     ecfg = setup_env_config(cfg, env)
     while True:
         print(f"{C.BOLD}—— {env} · {ecfg['kibana']} ——{C.RESET}")
-        kql = ask("KQL 关键字(可空): ", "")
+        kql = ask("查询关键字(Lucene语法, 可空): ", "")
         last = ask("时间窗[15m]: ", "15m")
         window = parse_last(last)
         to_ms = int(time.time() * 1000)
@@ -377,7 +393,12 @@ def menu_loop() -> int:
         fn = lambda ck: kbn_request(ecfg["kibana"], SEARCH_PATH,
                                     cookie=ck, body=body)[:2]
         try:
-            _, data = request_with_relogin(fn, env, ecfg)
+            status, data = request_with_relogin(fn, env, ecfg)
+            if status != 200:
+                detail = json.dumps(data, ensure_ascii=False)[:300] if data else ""
+                raise SystemExit(
+                    f"✗ 查询失败 (HTTP {status}) {detail}\n"
+                    f"  若为 parsing_exception/版本漂移: 按 F12 抓包核对搜索层常量")
             print(fmt_rows(parse_hits(data), highlight=kql))
         except SystemExit as e:
             print(e)

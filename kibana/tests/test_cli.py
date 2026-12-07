@@ -21,7 +21,7 @@ class TestCli(unittest.TestCase):
         kibana.CACHE_DIR = self._orig_cache
 
     def test_parse_args_defaults(self):
-        """无位置参数 → env=None 进菜单形态, 默认 15m/200"""
+        """无位置参数 → env=None 进菜单形态, 默认 15m/200; 文案不含误导性 KQL"""
         a = kibana.parse_args([])
         self.assertIsNone(a.env)
         self.assertIsNone(a.query)
@@ -113,6 +113,54 @@ class TestCli(unittest.TestCase):
             srv.server_close()
             kibana.CONFIG_PATH = self._orig_cfg
 
+
+    def test_search_error_surfaced(self):
+        """搜索返回 400+parsing_exception → SystemExit 文案含错误详情与 F12 指引,
+        绝不静默变成「无匹配日志」(评审 Critical 发现 1)"""
+        import io
+        import contextlib
+        import threading
+        from http.server import BaseHTTPRequestHandler as B, HTTPServer
+
+        class Mock400(B):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", 0) or 0)
+                self.rfile.read(n) if n else None
+                if self.path == "/internal/security/login":
+                    self.send_response(200)
+                    self.send_header("Set-Cookie", "security/sid=mock_sid")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                else:
+                    body = json.dumps({"statusCode": 400, "message":
+                                       "parsing_exception: [language] query malformed"}).encode()
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+
+        srv = HTTPServer(("127.0.0.1", 0), Mock400)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self._orig_cfg = kibana.CONFIG_PATH
+        kibana.CONFIG_PATH = os.path.join(self.tmp, "config.json")
+        try:
+            kibana.save_config(kibana.CONFIG_PATH, {
+                "e1": {"kibana": f"http://127.0.0.1:{srv.server_address[1]}",
+                       "dataView": "dv-x", "username": "u", "password": "p"}})
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as ctx:
+                    kibana.run_query(["e1", "error", "--last", "1h", "--json"])
+            self.assertIn("parsing_exception", str(ctx.exception))
+            self.assertIn("F12", str(ctx.exception))
+            self.assertNotIn("无匹配日志", out.getvalue())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            kibana.CONFIG_PATH = self._orig_cfg
 
     def test_run_query_empty_result_jsonl(self):
         """空结果 + --json: stdout 无输出(管道安全), 提示走 stderr"""
