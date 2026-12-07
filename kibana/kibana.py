@@ -206,5 +206,40 @@ def list_data_views(base: str, cookie: str) -> list:
     return [(v.get("id", ""), v.get("title", "")) for v in data.get("dataView", [])]
 
 
+# ---------- 输出层 ----------
+
+class C:
+    """ANSI 颜色 (对齐 ktool.py)"""
+    RESET = "\033[0m"
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    RED = "\033[31;1m"
+    GREEN = "\033[32;1m"
+    YELLOW = "\033[33;1m"
+    CYAN = "\033[36;1m"
+
+
+def fmt_rows(rows: list, highlight: str = "", max_msg: int = 120) -> str:
+    """row 列表 → 对齐四列文本; highlight 命中包红色; 空结果给提示"""
+    if not rows:
+        return f"{C.DIM}无匹配日志{C.RESET}"
+    ts_w = max(len(r["ts"]) for r in rows)
+    sv_w = max(len(r["service"]) for r in rows)
+    lv_w = max(len(r["level"]) for r in rows)
+    out = []
+    for r in rows:
+        msg = r["message"][:max_msg]
+        if highlight:
+            msg = msg.replace(highlight, f"{C.RED}{highlight}{C.RESET}")
+        out.append(f"{r['ts']:<{ts_w}}  {r['service']:<{sv_w}}  "
+                   f"{r['level']:<{lv_w}}  {msg}")
+    return "\n".join(out)
+
+
+def fmt_jsonl(rows: list) -> str:
+    """row 列表 → 每行一个 JSON 对象, 便于管道 jq 处理"""
+    return "\n".join(json.dumps(r, ensure_ascii=False) for r in rows)
+
+
 if __name__ == "__main__":
     print("CLI 入口待 Task 5 实现")  # 占位
