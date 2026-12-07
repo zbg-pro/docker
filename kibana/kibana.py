@@ -6,11 +6,15 @@
 依赖: Python3 标准库 (零第三方依赖)
 设计: docs/2026-12-07-kibana-cli-design.md
 """
+import argparse
+import copy
+import getpass
 import json
 import os
 import re
 import socket
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -241,5 +245,140 @@ def fmt_jsonl(rows: list) -> str:
     return "\n".join(json.dumps(r, ensure_ascii=False) for r in rows)
 
 
+# ---------- CLI 层 ----------
+
+def ask(prompt, default=None):
+    """读取输入; Ctrl+C/D 返回 None 取消, 空输入返回 default"""
+    try:
+        s = input(prompt).strip()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return None
+    return s if s else (default if default is not None else "")
+
+
+def parse_args(argv: list) -> argparse.Namespace:
+    """命令行解析; KQL 多词需引号包裹 (位置参数限制)"""
+    p = argparse.ArgumentParser(
+        prog="kibana.py",
+        description="Kibana 日志查询命令行工具 (纯只读)。无参数进交互菜单。")
+    p.add_argument("env", nargs="?", help="环境名: dev / prod (见 config.json)")
+    p.add_argument("query", nargs="?", help="KQL 查询语句, 可空表示全部")
+    p.add_argument("--last", default="15m", help="时间窗: 15m/2h/7d, 默认 15m")
+    p.add_argument("--limit", type=int, default=200, help="返回条数, 默认 200")
+    p.add_argument("--json", action="store_true", help="JSONL 输出便于管道")
+    p.add_argument("--init", action="store_true", help="交互式生成/更新配置")
+    return p.parse_args(argv)
+
+
+def cmd_init() -> int:
+    """交互式生成/更新 config.json, 回车保留现值, 密码用 getpass 不回显"""
+    cfg = load_config(CONFIG_PATH)
+    if not cfg:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+    for env in ("dev", "prod"):
+        cur = cfg.setdefault(env, {})
+        print(f"{C.BOLD}—— {env} ——{C.RESET}")
+        cur["kibana"] = ask(f"Kibana地址[{cur.get('kibana', '')}]: ",
+                            cur.get("kibana", ""))
+        cur["dataViewId"] = ask(f"数据视图ID[{cur.get('dataViewId', '')}]: ",
+                                cur.get("dataViewId", ""))
+        cur["username"] = ask(f"账号[{cur.get('username', '')}]: ",
+                              cur.get("username", ""))
+        pw = getpass.getpass("密码[回车保留]: ")
+        if pw:
+            cur["password"] = pw
+    save_config(CONFIG_PATH, cfg)
+    print(f"✓ 配置已写入 {CONFIG_PATH} (权限 600, 已被 .gitignore 排除)")
+    return 0
+
+
+def setup_env_config(cfg: dict, env: str) -> dict:
+    """环境未配齐时引导补全: 列数据视图选择并写回 config.json"""
+    changed = False
+    if env not in cfg:
+        cfg[env] = {}
+    ecfg = cfg[env]
+    if not ecfg.get("kibana"):
+        ecfg["kibana"] = ask(f"{env} Kibana地址: ")
+        changed = True
+    if not ecfg.get("dataViewId"):
+        cookie = login(ecfg["kibana"], ecfg.get("username"), ecfg.get("password"))
+        views = list_data_views(ecfg["kibana"], cookie)
+        for i, (vid, title) in enumerate(views, 1):
+            print(f"  {i}. {title}  ({vid})")
+        pick = ask("选择数据视图序号: ")
+        idx = int(pick) - 1 if pick.isdigit() and 0 < int(pick) <= len(views) else 0
+        ecfg["dataViewId"] = views[idx][0] if views else ""
+        changed = True
+    if changed:
+        save_config(CONFIG_PATH, cfg)
+    return ecfg
+
+
+def run_query(argv: list) -> int:
+    """命令行查询编排: 校验时间窗 → 配置 → cookie → 搜索 → 输出"""
+    args = parse_args(argv)
+    window = parse_last(args.last)  # 参数合法性最先校验
+    cfg = load_config(CONFIG_PATH)
+    ecfg = require_env(cfg, args.env)
+    to_ms = int(time.time() * 1000)
+    body = build_search_body(args.query, to_ms - window, to_ms,
+                             args.limit, ecfg["dataViewId"])
+    fn = lambda ck: kbn_request(ecfg["kibana"], SEARCH_PATH,
+                                cookie=ck, body=body)
+    _, data = request_with_relogin(fn, args.env, ecfg)
+    rows = parse_hits(data)
+    if args.json:
+        print(fmt_jsonl(rows))
+    else:
+        print(fmt_rows(rows, highlight=args.query or ""))
+    return 0
+
+
+def menu_loop() -> int:
+    """交互菜单: 选环境 → 补配置 → 输KQL/时间窗 → 展示 → 回车刷新/q退出"""
+    cfg = load_config(CONFIG_PATH)
+    if not cfg:
+        cfg = copy.deepcopy(DEFAULT_CONFIG)
+    envs = [e for e, v in cfg.items() if v.get("kibana")]
+    if not envs:
+        raise SystemExit("✗ 尚无可用环境, 先运行 kibana.py --init")
+    for i, e in enumerate(envs, 1):
+        print(f"  {i}. {e}  ({cfg[e]['kibana']})")
+    pick = ask("选择环境序号[1]: ", "1")
+    idx = int(pick) - 1 if pick.isdigit() and 0 < int(pick) <= len(envs) else 0
+    env = envs[idx]
+    ecfg = setup_env_config(cfg, env)
+    while True:
+        print(f"{C.BOLD}—— {env} · {ecfg['kibana']} ——{C.RESET}")
+        kql = ask("KQL 关键字(可空): ", "")
+        last = ask("时间窗[15m]: ", "15m")
+        window = parse_last(last)
+        to_ms = int(time.time() * 1000)
+        body = build_search_body(kql, to_ms - window, to_ms, 200,
+                                 ecfg["dataViewId"])
+        fn = lambda ck: kbn_request(ecfg["kibana"], SEARCH_PATH,
+                                    cookie=ck, body=body)
+        try:
+            _, data = request_with_relogin(fn, env, ecfg)
+            print(fmt_rows(parse_hits(data), highlight=kql))
+        except SystemExit as e:
+            print(e)
+        act = ask("回车=重新查询 / n=新条件 / q=退出: ", "")
+        if act is None or act == "q":
+            return 0
+
+
+def main(argv: list) -> int:
+    """入口分发: --init 走引导, 带 env 走单次查询, 否则进交互菜单"""
+    args = parse_args(argv)
+    if args.init:
+        return cmd_init()
+    if args.env:
+        return run_query(argv)
+    return menu_loop()
+
+
 if __name__ == "__main__":
-    print("CLI 入口待 Task 5 实现")  # 占位
+    sys.exit(main(sys.argv[1:]))
