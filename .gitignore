@@ -1,0 +1,29 @@
+# 仅提交源码与脚本，运行时/构建产物不入库
+dubbo-admin-src/
+mysql/
+net/
+remote-debug/
+zk-proxy/
+dubbo-admin/
+
+node_modules/
+dist/
+*.dmg
+*.zip
+
+# 采集报告、K8s deployment 备份（含线上凭据，禁止外传）
+jvm/memleak/reports/
+jvm/memleak/backup/
+
+# Redis 运行时数据
+redis/data/
+
+# 编辑器与系统杂项
+.DS_Store
+.idea/
+.openchamber/
+*.log
+__pycache__/
+
+# 原子仓库历史备份（不随仓库分发）
+.nested-git/

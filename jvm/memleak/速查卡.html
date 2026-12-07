@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>JVM 内存泄漏速查卡</title>
+<style>
+  @page { size: A4; margin: 12mm; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+         color:#1a1a1a; font-size:12px; line-height:1.45; margin:0; padding:0; max-width:190mm; background:#fff; }
+  h1 { font-size:19px; margin:0 0 2px; }
+  .sub { color:#666; font-size:11px; margin-bottom:8px; }
+  h2 { font-size:13px; margin:0 0 5px; padding-bottom:3px; border-bottom:1px solid #e5e5e5; }
+  .box { border:1px solid #ccc; border-radius:6px; padding:7px 10px; margin-bottom:8px; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  ul { margin:2px 0; padding-left:16px; } li { margin:1px 0; }
+  .flow { display:flex; gap:4px; flex-wrap:wrap; margin:4px 0; }
+  .flow span { background:#eef3ff; border:1px solid #c7d4ff; border-radius:4px; padding:2px 7px; font-size:11px; }
+  table { width:100%; border-collapse:collapse; font-size:11px; }
+  th,td { border:1px solid #ccc; padding:2px 5px; text-align:left; vertical-align:top; }
+  th { background:#f3f3f3; }
+  .danger { color:#c0392b; font-weight:bold; }
+  .ok { color:#1e8449; font-weight:bold; }
+  .motto { background:#fff8e1; border:1px solid #f0c36d; border-radius:6px; padding:6px 10px; font-size:12px; margin-bottom:8px; }
+  code { background:#f3f3f3; padding:0 3px; border-radius:3px; font-size:11px; font-family:monospace; }
+  .tight { margin:2px 0; }
+  .hint { color:#888; font-size:10px; }
+  @media print { .no-print { display:none; } }
+</style>
+</head>
+<body>
+
+<h1>JVM 内存泄漏速查卡</h1>
+<div class="sub">工具挂机采集 → 读 4 个东西 → 对号入座。不靠 AI 也能做。</div>
+
+<div class="box">
+  <div class="flow">
+    <span>① 准备(找PID jps -l)</span><span>→</span>
+    <span>② 启动(./run.sh)</span><span>→</span>
+    <span>③ 等数据(tail)</span><span>→</span>
+    <span>④ 分析(读报告4步)</span><span>→</span>
+    <span>⑤ 结论(对号入座)</span>
+  </div>
+  <div class="tight"><code>k8s: ./run.sh k8s app=vgateway org.api 8h vgateway</code></div>
+  <div class="tight"><code>物理机: ./run.sh local &lt;pid&gt; com.vfund 4h mysvc</code></div>
+</div>
+
+<h2>④ 读报告 4 步（关键，别跳）</h2>
+<div class="grid2">
+  <div class="box">
+    <b>1. 内存总览</b><br>
+    堆涨多 + RSS涨 → <b>堆内</b><br>
+    堆不涨 + RSS涨 → <span class="danger">堆外</span><br>
+    都稳 → <span class="ok">正常</span>
+  </div>
+  <div class="box">
+    <b>2. 趋势判定</b><br>
+    老年代「GC后谷值」<b>一次次抬高</b> → <span class="danger">泄漏</span><br>
+    元空间只涨不落 → 类加载泄漏<br>
+    GC压力后半段变多 → 加重
+  </div>
+  <div class="box">
+    <b>3. 嫌疑类排行</b><br>
+    曲线 <b>单调涨</b>（207,401,593…）= 真的<br>
+    来回波动 = 正常业务对象<br>
+    <span class="hint">$$EnhancerBySpringCGLIB$$ 是代理，忽略</span>
+  </div>
+  <div class="box">
+    <b>4. 真假验证</b><br>
+    <code>reclaimed</code> = 缓存/可回收<br>
+    <code>bounded</code> = 有界稳态（正常）<br>
+    <code class="danger">leak</code> = 真泄漏，重点查
+  </div>
+</div>
+
+<h2>⑤ 结论判定表</h2>
+<table>
+  <tr><th>内存总览</th><th>趋势</th><th>嫌疑类</th><th>真假</th><th>结论</th></tr>
+  <tr><td>堆涨多</td><td>台阶 leak</td><td>X 类单调涨</td><td>leak</td><td><b>堆内泄漏：X 类</b></td></tr>
+  <tr><td>堆不涨+RSS涨</td><td>normal</td><td>—</td><td>—</td><td><b>堆外泄漏</b></td></tr>
+  <tr><td>堆稳</td><td>normal</td><td>类 bounded</td><td>bounded</td><td>正常（有界稳态）</td></tr>
+  <tr><td>都稳</td><td>normal</td><td>无</td><td>—</td><td><b>无泄漏</b></td></tr>
+</table>
+
+<div class="motto" style="margin-top:8px;">
+  <b>一句口诀</b>：堆看涨不涨；RSS 比堆多多少；<b>堆稳住但 RSS 涨 = 堆外</b>；全稳 = 没事，别折腾。
+</div>
+
+<h2>两个「标准脸」（照这对号入座）</h2>
+<div class="grid2">
+  <div class="box">
+    <b class="danger">有泄漏 —— LeakDemo</b>
+    <ul class="tight">
+      <li>堆 41→230MB（+189）</li>
+      <li>老年代谷值连续 5 次抬高</li>
+      <li><code>LeakDemo$LeakObj</code> 曲线 207→1175 单调涨</li>
+      <li>真假验证：<code>leak</code></li>
+    </ul>
+  </div>
+  <div class="box">
+    <b class="ok">无泄漏 —— trade001</b>
+    <ul class="tight">
+      <li>老年代 769 / 872MB <b>稳</b>（涨不动）</li>
+      <li>RSS 1685MB 稳；元空间 81MB 稳</li>
+      <li>堆外 ~730MB 稳</li>
+      <li>真假验证：normal</li>
+    </ul>
+  </div>
+</div>
+
+<h2>常见坑</h2>
+<ul class="tight">
+  <li>报告「GC压力」负数 / FGC 归零 → <b>采集跨了发版</b>（新JVM从0计），只看发版后那段。</li>
+  <li>自检失败「无法连接 pid」→ 镜像没 jstat/jcmd（slim/JRE），换完整 JDK。</li>
+  <li>内存总览「堆外」显示 0 但 RSS 明显大 → macOS 的 ps rss 偏小，<b>以 Linux /proc 为准</b>。</li>
+  <li>嫌疑类太多看花眼 → 只看<b>曲线单调涨</b>的那个；CGLIB 代理忽略。</li>
+  <li>想看高频趋势 → 加 <code>--histo-all</code>（不触发GC，但不判泄漏，只看粗趋势）。</li>
+</ul>
+
+</body>
+</html>

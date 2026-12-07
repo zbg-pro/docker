@@ -1,0 +1,38 @@
+{
+  "name": "autostart-manager",
+  "version": "1.0.0",
+  "description": "macOS 开机自启动管家 - 界面添加 sh 脚本即注册 launchd 开机运行",
+  "main": "main.js",
+  "author": "zhangling",
+  "license": "ISC",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/",
+    "dist": "electron-builder --mac",
+    "pack": "electron-builder --dir"
+  },
+  "devDependencies": {
+    "electron": "^41.7.1",
+    "electron-builder": "^26.15.3"
+  },
+  "build": {
+    "appId": "com.vfund.autostart.manager",
+    "productName": "开机自启动管家",
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer/**/*",
+      "lib/**/*"
+    ],
+    "mac": {
+      "category": "public.app-category.utilities",
+      "target": ["dmg", "zip"],
+      "icon": "assets/icon.png",
+      "identity": null
+    },
+    "dmg": {
+      "title": "开机自启动管家",
+      "window": { "width": 540, "height": 380 }
+    }
+  }
+}

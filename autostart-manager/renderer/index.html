@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>开机自启动管家</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { font: 14px/1.6 -apple-system, "PingFang SC", sans-serif; background: #f5f6f8; color: #1d2129; padding: 20px; }
+  header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+  h1 { font-size: 18px; }
+  button { cursor: pointer; border: none; border-radius: 6px; padding: 7px 14px; font-size: 13px; }
+  .btn-add { background: #165dff; color: #fff; }
+  .btn-add:hover { background: #4080ff; }
+  .card { background: #fff; border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+  .row { display: flex; align-items: center; gap: 10px; }
+  .name { font-weight: 600; font-size: 15px; }
+  .badge { font-size: 12px; padding: 1px 8px; border-radius: 10px; }
+  .badge.running { background: #e8ffea; color: #00b42a; }
+  .badge.stopped { background: #f2f3f5; color: #86909c; }
+  .badge.failed { background: #ffece8; color: #f53f3f; }
+  .preset { background: #fff7e8; color: #d25f00; font-size: 12px; padding: 1px 8px; border-radius: 10px; }
+  .script-path { color: #86909c; font-size: 12px; margin-top: 4px; word-break: break-all; }
+  .actions { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+  .btn-ghost { background: #f2f3f5; color: #4e5969; }
+  .btn-ghost:hover { background: #e5e6eb; }
+  .btn-danger { background: #ffece8; color: #f53f3f; }
+  .switch { position: relative; width: 40px; height: 22px; }
+  .switch input { opacity: 0; width: 0; height: 0; }
+  .slider { position: absolute; inset: 0; background: #c9cdd4; border-radius: 22px; transition: .2s; }
+  .slider::before { content: ""; position: absolute; width: 18px; height: 18px; border-radius: 50%; background: #fff; top: 2px; left: 2px; transition: .2s; }
+  .switch input:checked + .slider { background: #00b42a; }
+  .switch input:checked + .slider::before { transform: translateX(18px); }
+  #log-drawer { position: sticky; bottom: 0; z-index: 10; display: none; background: #1d2129; color: #a9d6a9; font: 12px/1.5 Menlo, monospace; border-radius: 10px; padding: 14px; margin-top: 12px; white-space: pre-wrap; max-height: 260px; overflow: auto; }
+  #toast { position: fixed; left: 50%; bottom: 30px; transform: translateX(-50%); background: #1d2129; color: #fff; padding: 8px 18px; border-radius: 8px; display: none; }
+  .empty { text-align: center; color: #86909c; padding: 60px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>开机自启动管家</h1>
+  <button class="btn-add" onclick="chooseAndAdd()">＋ 添加脚本</button>
+</header>
+<div id="list"></div>
+<div id="log-drawer"></div>
+<div id="toast"></div>
+<script>
+// 浏览器预览垫片：Electron 里 window.api 由 preload 提供，此处仅 mock
+if (!window.api) {
+  const mock = [
+    { name: 'consul', label: 'Consul 服务注册中心', preset: true, enabled: true, loaded: true, pid: 65701, scriptPath: '/opt/homebrew/bin/consul agent -dev' },
+    { name: 'certs-sync', label: '证书同步 /tmp/certs', preset: true, enabled: true, loaded: true, lastExit: '0', scriptPath: '/Users/zhangling/vfund/certs-sync.sh' },
+    { name: 'demo-script', label: 'demo-script', enabled: false, loaded: false, scriptPath: '/Users/zhangling/scripts/demo.sh' },
+  ];
+  window.api = {
+    list: () => Promise.resolve(JSON.parse(JSON.stringify(mock))),
+    chooseScript: () => new Promise((resolve) => {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = '.sh,.command';
+      input.oncancel = () => resolve(null);
+      input.onchange = () => resolve(input.files[0] ? `/Users/zhangling/scripts/${input.files[0].name}` : null);
+      input.click();
+    }),
+    add: (p) => {
+      mock.push({ name: p.scriptPath.split('/').pop().replace(/\.sh$/, ''), label: '', enabled: true, loaded: false, scriptPath: p.scriptPath });
+      return Promise.resolve();
+    },
+    remove: (name) => { const i = mock.findIndex((t) => t.name === name); if (i >= 0) mock.splice(i, 1); return Promise.resolve(); },
+    toggle: (name, enabled) => { const t = mock.find((x) => x.name === name); if (t) t.enabled = enabled; return Promise.resolve(); },
+    run: (name) => { const t = mock.find((x) => x.name === name); if (t) { t.pid = Math.floor(10000 + Math.random() * 50000); } return Promise.resolve(); },
+    getLog: (name) => Promise.resolve(`[preview] 任务 ${name} 模拟日志\n2026-09-20 09:00:01 启动脚本 ${name}\n2026-09-20 09:00:02 初始化完成，退出码 0`),
+  };
+}
+const $ = (s) => document.querySelector(s);
+let logName = null;
+
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.style.display = 'block';
+  setTimeout(() => (t.style.display = 'none'), 2500);
+}
+
+function badge(t) {
+  if (t.pid) return '<span class="badge running">运行中</span>';
+  if (!t.enabled) return '<span class="badge stopped">已禁用</span>';
+  if (t.loaded && t.lastExit && t.lastExit !== '0') return `<span class="badge failed">上次退出码 ${t.lastExit}</span>`;
+  if (t.loaded) return '<span class="badge stopped">已注册</span>';
+  return '<span class="badge stopped">未加载</span>';
+}
+
+async function render() {
+  const tasks = await window.api.list();
+  $('#list').innerHTML = tasks.length === 0
+    ? '<div class="empty">暂无任务，点右上角「＋ 添加脚本」开始</div>'
+    : tasks.map((t) => `
+      <div class="card">
+        <div class="row">
+          <span class="name">${t.label || t.name}</span>
+          ${t.preset ? '<span class="preset">内置</span>' : ''}
+          ${badge(t)}
+          <div class="actions">
+            <label class="switch" title="启用/禁用">
+              <input type="checkbox" ${t.enabled ? 'checked' : ''} onchange="toggle('${t.name}', this.checked)">
+              <span class="slider"></span>
+            </label>
+            <button class="btn-ghost" onclick="runNow('${t.name}')">立即运行</button>
+            <button class="btn-ghost" onclick="showLog('${t.name}')">日志</button>
+            ${t.preset ? '' : `<button class="btn-danger" onclick="remove('${t.name}')">删除</button>`}
+          </div>
+        </div>
+        <div class="script-path">${t.scriptPath || t.command.join(' ')}</div>
+      </div>`).join('');
+  if (logName) await showLog(logName, true);
+}
+
+async function chooseAndAdd() {
+  const scriptPath = await window.api.chooseScript();
+  if (!scriptPath) return;
+  try {
+    const before = document.querySelectorAll('.card').length;
+    await window.api.add({ scriptPath, keepAlive: false });
+    toast('已添加并启用，下次登录自动运行');
+    await render();
+    const cards = document.querySelectorAll('.card');
+    if (cards.length > before) {
+      cards[cards.length - 1].scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  } catch (e) {
+    toast('添加失败：' + e.message);
+  }
+}
+
+async function toggle(name, enabled) {
+  try {
+    await window.api.toggle(name, enabled);
+    toast(enabled ? '已启用' : '已禁用');
+    await render();
+  } catch (e) { toast(e.message); await render(); }
+}
+
+async function runNow(name) {
+  try {
+    await window.api.run(name);
+    toast('已触发运行');
+    setTimeout(render, 800);
+  } catch (e) { toast('运行失败：' + e.message); }
+}
+
+async function remove(name) {
+  if (!confirm(`确定删除任务「${name}」？将同时取消其开机自启。`)) return;
+  try {
+    await window.api.remove(name);
+    if (logName === name) { logName = null; document.querySelector('#log-drawer').style.display = 'none'; }
+    toast('已删除');
+    await render();
+  } catch (e) { toast(e.message); }
+}
+
+async function showLog(name, keep) {
+  if (!keep) {
+    logName = logName === name ? null : name;
+    if (!logName) { $('#log-drawer').style.display = 'none'; return; }
+  }
+  const text = await window.api.getLog(logName);
+  const drawer = $('#log-drawer');
+  drawer.textContent = text;
+  drawer.style.display = 'block';
+  drawer.scrollTop = drawer.scrollHeight;
+}
+
+render();
+</script>
+</body>
+</html>
