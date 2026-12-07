@@ -34,13 +34,16 @@ class MockKbn(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path == "/internal/security/login":
             MockKbn.login_count += 1
-            if self.headers.get("kbn-xsrf") != "true":
-                self._reply(400)
+            if not self.headers.get("kbn-version"):
+                self._reply(400)  # 9.x 要求 kbn-version 头做 CSRF 防护
                 return
             body = self._read_body()
-            if body.get("username") == "u" and body.get("password") == "p":
+            params = body.get("params", {})
+            if (body.get("providerType") == "basic"
+                    and params.get("username") == "u"
+                    and params.get("password") == "p"):
                 self.send_response(200)
-                self.send_header("Set-Cookie", "sid=mock_sid; Path=/; HttpOnly")
+                self.send_header("Set-Cookie", "security/sid=mock_sid; Path=/; HttpOnly")
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(b"{}")
@@ -68,7 +71,7 @@ class TestAuth(unittest.TestCase):
         self.server = HTTPServer(("127.0.0.1", 0), MockKbn)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
-        self.cfg = {"kibana": self.base, "dataViewId": "d",
+        self.cfg = {"kibana": self.base, "dataView": "d",
                     "username": "u", "password": "p"}
 
     def tearDown(self):
@@ -77,9 +80,9 @@ class TestAuth(unittest.TestCase):
         kibana.CACHE_DIR = self._orig_cache
 
     def test_login_ok(self):
-        """登录返回 sid cookie 且请求体/xsrf 头正确送达"""
+        """登录返回完整 cookie 名值对且请求体/xsrf 头正确送达"""
         cookie = kibana.login(self.base, "u", "p")
-        self.assertEqual(cookie, "sid=mock_sid")
+        self.assertEqual(cookie, "security/sid=mock_sid")
         self.assertEqual(MockKbn.login_count, 1)
 
     def test_login_bad_password(self):
@@ -90,11 +93,11 @@ class TestAuth(unittest.TestCase):
     def test_ensure_cookie_cache_roundtrip(self):
         """首次登录写缓存; 二次调用走缓存不再触发登录"""
         c1 = kibana.ensure_cookie("dev", self.cfg)
-        self.assertEqual(c1, "sid=mock_sid")
+        self.assertEqual(c1, "security/sid=mock_sid")
         self.assertTrue(os.path.exists(
             os.path.join(self.tmp, "dev.cookie")))
         c2 = kibana.ensure_cookie("dev", self.cfg)
-        self.assertEqual(c2, "sid=mock_sid")
+        self.assertEqual(c2, "security/sid=mock_sid")
         self.assertEqual(MockKbn.login_count, 1)  # 仅首次登录一次
 
     def test_relogin_once_on_401(self):

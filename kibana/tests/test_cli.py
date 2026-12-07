@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """CLI 层单元测试: 参数解析与入口校验"""
+import json
 import os
 import sys
 import tempfile
@@ -10,6 +11,15 @@ import kibana
 
 
 class TestCli(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self._orig_cache = kibana.CACHE_DIR
+        kibana.CACHE_DIR = self.tmp
+
+    def tearDown(self):
+        kibana.CACHE_DIR = self._orig_cache
+
     def test_parse_args_defaults(self):
         """无位置参数 → env=None 进菜单形态, 默认 15m/200"""
         a = kibana.parse_args([])
@@ -35,6 +45,120 @@ class TestCli(unittest.TestCase):
         with self.assertRaises(SystemExit) as ctx:
             kibana.run_query(["dev", "x", "--last", "15x", "--limit", "10", "--json"])
         self.assertIn("时间窗", str(ctx.exception))
+
+
+    def test_run_query_end_to_end(self):
+        """完整链路: config → 登录 → 搜索 → 输出; fn 契约 2 元组不被 3 元组击穿"""
+        import io
+        import contextlib
+        import threading
+        from http.server import BaseHTTPRequestHandler as B, HTTPServer
+        self._orig_cfg = kibana.CONFIG_PATH
+        kibana.CONFIG_PATH = os.path.join(self.tmp, "config.json")
+
+        class MockSearch(B):
+            def log_message(self, *a):
+                pass
+
+            def handle_one_request(self):
+                try:
+                    return super().handle_one_request()
+                except Exception:
+                    import traceback
+                    traceback.print_exc(file=sys.stderr)
+                    raise
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", 0) or 0)
+                body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+                if self.path == "/internal/security/login":
+                    self.send_response(200)
+                    self.send_header("Set-Cookie", "security/sid=mock_sid")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                elif self.path == "/internal/search/es":
+                    es = body.get("params", {}).get("body", {})
+                    assert es.get("size") == 3, "size 应透传到 ES DSL"
+                    resp = {"rawResponse": {"hits": {"hits": [
+                        {"_source": {"@timestamp": "t1", "level": "ERROR",
+                                     "app": "a1", "message": "boom"}}]}}}
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps(resp).encode())
+                elif self.path == "/api/features":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+        srv = HTTPServer(("127.0.0.1", 0), MockSearch)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            # base 换成本 mock
+            kibana.save_config(kibana.CONFIG_PATH, {
+                "e1": {"kibana": f"http://127.0.0.1:{srv.server_address[1]}",
+                       "dataView": "dv-x", "username": "u", "password": "p"}})
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = kibana.run_query(["e1", "error", "--last", "1h",
+                                       "--limit", "3", "--json"])
+            out = buf.getvalue()
+            self.assertEqual(rc, 0)
+            self.assertIn("boom", out)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            kibana.CONFIG_PATH = self._orig_cfg
+
+
+    def test_run_query_empty_result_jsonl(self):
+        """空结果 + --json: stdout 无输出(管道安全), 提示走 stderr"""
+        import io
+        import contextlib
+        import threading
+        from http.server import BaseHTTPRequestHandler as B, HTTPServer
+
+        class MockEmpty(B):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length", 0) or 0)
+                self.rfile.read(n) if n else None
+                if self.path == "/internal/security/login":
+                    self.send_response(200)
+                    self.send_header("Set-Cookie", "security/sid=mock_sid")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                else:
+                    resp = {"rawResponse": {"hits": {"hits": []}}}
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps(resp).encode())
+
+        srv = HTTPServer(("127.0.0.1", 0), MockEmpty)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self._orig_cfg = kibana.CONFIG_PATH
+        kibana.CONFIG_PATH = os.path.join(self.tmp, "config.json")
+        try:
+            kibana.save_config(kibana.CONFIG_PATH, {
+                "e1": {"kibana": f"http://127.0.0.1:{srv.server_address[1]}",
+                       "dataView": "dv-x", "username": "u", "password": "p"}})
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = kibana.run_query(["e1", "nomatch", "--last", "1h",
+                                       "--limit", "3", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.getvalue().strip(), "")  # stdout 纯净
+            self.assertIn("无匹配日志", err.getvalue())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            kibana.CONFIG_PATH = self._orig_cfg
 
 
 if __name__ == "__main__":

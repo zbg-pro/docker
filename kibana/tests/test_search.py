@@ -12,10 +12,6 @@ sys.path.insert(0, __import__("os").path.join(
 import kibana
 
 
-def _hit(fields):
-    return {"fields": fields}
-
-
 class MockDataViews(BaseHTTPRequestHandler):
     """承接 GET /api/data_views 的最小 mock"""
 
@@ -24,7 +20,7 @@ class MockDataViews(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/api/data_views":
-            body = json.dumps({"dataView": [
+            body = json.dumps({"data_view": [  # 9.x 实测字段名 data_view
                 {"id": "id-a", "title": "logs-a"},
                 {"id": "id-b", "title": "logs-b"},
             ]}).encode()
@@ -47,37 +43,45 @@ class TestSearch(unittest.TestCase):
         self.assertEqual(kibana.parse_last(""), 15 * 60 * 1000)  # 空串回退 15m
 
     def test_build_search_body(self):
-        """payload 结构契约: index/kuery/size/sort/range 集中一处"""
+        """payload 结构契约: params.body 装 ES DSL, KQL 输入按 query_string 透传"""
         body = kibana.build_search_body("error", 1000, 2000, 50, "dv-1")
         p = body["params"]
         self.assertEqual(p["index"], "dv-1")
         inner = p["body"]
-        self.assertEqual(inner["query"]["language"], "kuery")
-        self.assertEqual(inner["query"]["query"], "error")
         self.assertEqual(inner["size"], 50)
+        # 非空输入 → query_string(Lucene 语法); range 固定拼进 filter
+        q = inner["query"]["bool"]
+        self.assertEqual(q["must"], [{"query_string": {"query": "error"}}])
+        self.assertEqual(q["filter"], [{"range": {"@timestamp": {
+            "gte": 1000, "lte": 2000, "format": "epoch_millis"}}}])
         self.assertEqual(inner["sort"], [{"@timestamp": {"order": "desc"}}])
-        self.assertEqual(inner["range"], {"@timestamp": {"gte": 1000, "lte": 2000}})
+        # 空输入 → match_all
+        body2 = kibana.build_search_body("", 1000, 2000, 50, "dv-1")
+        self.assertEqual(body2["params"]["body"]["query"],
+                         {"bool": {"must": [{"match_all": {}}],
+                                   "filter": [{"range": {"@timestamp": {
+                                       "gte": 1000, "lte": 2000,
+                                       "format": "epoch_millis"}}}]}})
 
     def test_parse_hits(self):
-        data = {"hits": {"hits": [
-            _hit({"@timestamp": ["2026-12-07T10:00:00.000Z"],
-                  "log.level": ["ERROR"],
-                  "kubernetes.pod.name": ["app-abc"],
-                  "message": ["boom"]}),
-            _hit({"@timestamp": "2026-12-07T10:01:00.000Z",  # 裸字符串值
-                  "log.level": "INFO",
-                  "kubernetes.pod.name": "app-xyz",
-                  "json.message": "from-json-msg"}),  # message 缺失回退 json.message
-            _hit({}),  # 全缺失 → 空串
-        ]}}
+        """/internal/search/es 响应: rawResponse.hits.hits 的 _source 直接字段"""
+        data = {"rawResponse": {"hits": {"hits": [
+            {"_source": {"@timestamp": "2026-12-04T19:41:22.195Z",
+                         "level": "ERROR", "app": "bitex-uc-gateway",
+                         "hostname": "pod-abc-123", "message": "boom"}},
+            {"_source": {"@timestamp": "2026-12-04T19:41:23.195Z",
+                         "level": "INFO", "message": "no-app-field"}},  # 无 app 回退 hostname? 无 → 空串
+            {"_source": {"level": "WARN", "app": "x"}},  # 缺 ts/message → 空串
+        ]}}}
         rows = kibana.parse_hits(data)
         self.assertEqual(len(rows), 3)
-        self.assertEqual(rows[0], {"ts": "2026-12-07T10:00:00.000Z",
-                                   "service": "app-abc",
+        self.assertEqual(rows[0], {"ts": "2026-12-04T19:41:22.195Z",
+                                   "service": "bitex-uc-gateway",
                                    "level": "ERROR",
                                    "message": "boom"})
-        self.assertEqual(rows[1]["message"], "from-json-msg")
-        self.assertEqual(rows[2], {"ts": "", "service": "", "level": "", "message": ""})
+        self.assertEqual(rows[1]["service"], "")  # app 缺失且无 hostname → 空串
+        self.assertEqual(rows[2]["ts"], "")
+        self.assertEqual(rows[2]["message"], "")
 
     def test_list_data_views(self):
         server = HTTPServer(("127.0.0.1", 0), MockDataViews)

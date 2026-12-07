@@ -17,9 +17,9 @@ class TestConfig(unittest.TestCase):
 
     def test_save_load_roundtrip(self):
         """密码含引号/反斜杠/中文时 json 无损往返"""
-        cfg = {"dev": {"kibana": "https://x.example.com", "dataViewId": "id-1",
+        cfg = {"dev": {"kibana": "https://x.example.com", "dataView": "id-1",
                        "username": "u", "password": "p@ss'wo\\rd\"中文"},
-               "prod": {"kibana": "", "dataViewId": ""}}
+               "prod": {"kibana": "", "dataView": ""}}
         kibana.save_config(self.cfg_path, cfg)
         self.assertEqual(kibana.load_config(self.cfg_path), cfg)
 
@@ -31,14 +31,14 @@ class TestConfig(unittest.TestCase):
 
     def test_require_env_missing_field(self):
         """字段为空时提示 --init 引导"""
-        cfg = {"prod": {"kibana": "", "dataViewId": ""}}
+        cfg = {"prod": {"kibana": "", "dataView": ""}}
         with self.assertRaises(SystemExit) as ctx:
             kibana.require_env(cfg, "prod")
         self.assertIn("--init", str(ctx.exception))
 
     def test_require_env_no_such_env(self):
         """环境不存在时同样提示 --init"""
-        cfg = {"dev": {"kibana": "https://x", "dataViewId": "d"}}
+        cfg = {"dev": {"kibana": "https://x", "dataView": "d"}}
         with self.assertRaises(SystemExit) as ctx:
             kibana.require_env(cfg, "prod")
         self.assertIn("--init", str(ctx.exception))

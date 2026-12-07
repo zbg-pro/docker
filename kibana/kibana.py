@@ -24,15 +24,19 @@ CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.j
 # cookie 缓存目录 (测试通过替换此常量重定向)
 CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "kibana-cli")
 
-# 默认配置: dev 地址与数据视图已确定, prod 留空待补
+# 目标 Kibana 版本 (9.x 用 kbn-version 头做 CSRF 防护, 升级版本时同步改这里)
+KBN_VERSION = "9.4.3"
+
+# 默认配置: dev 地址与数据视图已确定 (dataView 存索引模式 title, 非 UUID——
+# /internal/search/es 的 index 位置只认 title, UUID 会 0 分片), prod 留空待补
 DEFAULT_CONFIG = {
     "dev": {
         "kibana": "https://zh-kibana.dev.bitv-ex.com",
-        "dataViewId": "51c9e296-d3fc-486d-8dcb-76604202b8c2",
+        "dataView": "applog-*",
     },
     "prod": {
         "kibana": "",
-        "dataViewId": "",
+        "dataView": "",
     },
 }
 
@@ -59,7 +63,7 @@ def require_env(cfg: dict, env: str) -> dict:
     if env not in cfg:
         raise SystemExit(f"✗ 未配置环境 '{env}', {hint}")
     ecfg = cfg[env]
-    for key in ("kibana", "dataViewId"):
+    for key in ("kibana", "dataView"):
         if not ecfg.get(key):
             raise SystemExit(f"✗ 环境 '{env}' 缺少 {key}, {hint}")
     return ecfg
@@ -79,7 +83,8 @@ def kbn_request(base: str, path: str, cookie: str = None, body: dict = None,
                                  method="POST" if data is not None else "GET")
     if data is not None:
         req.add_header("Content-Type", "application/json")
-        req.add_header("kbn-xsrf", "true")  # Kibana 写操作类接口要求
+        req.add_header("kbn-version", KBN_VERSION)  # 9.x CSRF 防护
+        req.add_header("x-elastic-internal-origin", "Kibana")
     if cookie:
         req.add_header("Cookie", cookie)
     try:
@@ -95,18 +100,19 @@ def kbn_request(base: str, path: str, cookie: str = None, body: dict = None,
 
 
 def login(base: str, username: str, password: str) -> str:
-    """账号密码换 sid cookie"""
+    """账号密码换 cookie (Kibana 9.x basic provider 请求体格式)"""
     if not username or not password:
         raise SystemExit("✗ 缺少账号或密码, 运行 kibana.py --init 补充")
-    status, _, set_cookie = kbn_request(
-        base, "/internal/security/login",
-        body={"username": username, "password": password})
+    body = {
+        "providerType": "basic",
+        "providerName": "basic",
+        "currentURL": f"{base.rstrip('/')}/login",
+        "params": {"username": username, "password": password},
+    }
+    status, _, set_cookie = kbn_request(base, "/internal/security/login", body=body)
     if status != 200 or not set_cookie:
         raise SystemExit(f"✗ 登录失败 (HTTP {status}), 检查账号密码")
-    m = re.search(r"sid=([^;]+)", set_cookie)
-    if not m:
-        raise SystemExit("✗ 登录响应未携带 sid cookie")
-    return f"sid={m.group(1)}"
+    return set_cookie.split(";")[0].strip()  # 完整 name=value 对, 如 security/sid=xxx
 
 
 def cookie_path(env: str) -> str:
@@ -145,10 +151,13 @@ def request_with_relogin(fn, env: str, cfg: dict) -> tuple:
 
 
 # ---------- 搜索层 ----------
-# ⚠ 校准点: /internal/search 的 payload 随 Kibana 版本有差异。
-# 下方结构为 Kibana 8.x 骨架假设, Task 6 冒烟时按浏览器 F12 抓包的真实请求调整,
-# 同步修改 tests/test_search.py::test_build_search_body 的结构断言。
-SEARCH_PATH = "/internal/search"
+# 校准记录(2026-12-07, Kibana 9.4.3 真实环境):
+# - 搜索端点 /internal/search/es, body 为 {"params": {"index": <索引模式title>, "body": <ES DSL>}}
+#   平铺 ES DSL 会被静默忽略 query/size/sort (默认 match_all size=10), 必须包 params
+# - 查询语法: query_string (Lucene), 非 KQL; Kibana 侧 kuery 不经此端点
+# - 响应: {"rawResponse": {"hits": {"hits": [{"_source": {...}}]}}}
+# - 数据视图列表 GET /api/data_views → 字段名 data_view
+SEARCH_PATH = "/internal/search/es"
 
 
 def parse_last(s: str) -> int:
@@ -165,39 +174,43 @@ def parse_last(s: str) -> int:
 
 def build_search_body(query: str, from_ms: int, to_ms: int, limit: int,
                       data_view_id: str) -> dict:
-    """组装 /internal/search 请求体 (结构契约见 tests/test_search.py)"""
+    """组装 /internal/search/es 请求体 (结构契约见 tests/test_search.py)
+
+    输入按 query_string (Lucene 语法: 关键字 / 字段:值 / AND OR) 直传,
+    空输入用 match_all; 时间范围固定拼进 bool.filter。
+    """
+    inner_query = {"query_string": {"query": query}} if query else {"match_all": {}}
     return {
         "params": {
             "index": data_view_id,
             "body": {
                 "size": limit,
-                "query": {"language": "kuery", "query": query or ""},
+                "query": {
+                    "bool": {
+                        "must": [inner_query],
+                        "filter": [{"range": {"@timestamp": {
+                            "gte": from_ms, "lte": to_ms,
+                            "format": "epoch_millis"}}}],
+                    },
+                },
                 "sort": [{"@timestamp": {"order": "desc"}}],
-                "range": {"@timestamp": {"gte": from_ms, "lte": to_ms}},
             },
         },
     }
 
 
-def _first(v):
-    """Kibana 字段值可能是数组取首个, 也可能是裸值"""
-    if isinstance(v, list):
-        return v[0] if v else ""
-    return v
-
-
 def parse_hits(data: dict) -> list:
     """搜索响应 → row 列表 (键: ts/service/level/message), 字段缺失返回空串"""
-    hits = data.get("hits", {}).get("hits", []) if isinstance(data, dict) else []
+    hits = data.get("rawResponse", {}).get(
+        "hits", {}).get("hits", []) if isinstance(data, dict) else []
     rows = []
     for h in hits:
-        f = h.get("fields") or h.get("_source") or {}
-        msg = _first(f.get("message")) or _first(f.get("json.message")) or ""
+        f = h.get("_source", {})
         rows.append({
-            "ts": str(_first(f.get("@timestamp")) or ""),
-            "service": str(_first(f.get("kubernetes.pod.name")) or ""),
-            "level": str(_first(f.get("log.level")) or ""),
-            "message": str(msg),
+            "ts": str(f.get("@timestamp") or ""),
+            "service": str(f.get("app") or f.get("hostname") or ""),
+            "level": str(f.get("level") or ""),
+            "message": str(f.get("message") or ""),
         })
     return rows
 
@@ -207,7 +220,7 @@ def list_data_views(base: str, cookie: str) -> list:
     status, data, _ = kbn_request(base, "/api/data_views", cookie=cookie)
     if status != 200:
         raise SystemExit(f"✗ 获取数据视图失败 (HTTP {status})")
-    return [(v.get("id", ""), v.get("title", "")) for v in data.get("dataView", [])]
+    return [(v.get("id", ""), v.get("title", "")) for v in data.get("data_view", [])]
 
 
 # ---------- 输出层 ----------
@@ -281,8 +294,8 @@ def cmd_init() -> int:
         print(f"{C.BOLD}—— {env} ——{C.RESET}")
         cur["kibana"] = ask(f"Kibana地址[{cur.get('kibana', '')}]: ",
                             cur.get("kibana", ""))
-        cur["dataViewId"] = ask(f"数据视图ID[{cur.get('dataViewId', '')}]: ",
-                                cur.get("dataViewId", ""))
+        cur["dataView"] = ask(f"数据视图[{cur.get('dataView', '')}]: ",
+                              cur.get("dataView", ""))
         cur["username"] = ask(f"账号[{cur.get('username', '')}]: ",
                               cur.get("username", ""))
         pw = getpass.getpass("密码[回车保留]: ")
@@ -302,14 +315,14 @@ def setup_env_config(cfg: dict, env: str) -> dict:
     if not ecfg.get("kibana"):
         ecfg["kibana"] = ask(f"{env} Kibana地址: ")
         changed = True
-    if not ecfg.get("dataViewId"):
+    if not ecfg.get("dataView"):
         cookie = login(ecfg["kibana"], ecfg.get("username"), ecfg.get("password"))
         views = list_data_views(ecfg["kibana"], cookie)
         for i, (vid, title) in enumerate(views, 1):
             print(f"  {i}. {title}  ({vid})")
         pick = ask("选择数据视图序号: ")
         idx = int(pick) - 1 if pick.isdigit() and 0 < int(pick) <= len(views) else 0
-        ecfg["dataViewId"] = views[idx][0] if views else ""
+        ecfg["dataView"] = views[idx][0] if views else ""
         changed = True
     if changed:
         save_config(CONFIG_PATH, cfg)
@@ -324,13 +337,16 @@ def run_query(argv: list) -> int:
     ecfg = require_env(cfg, args.env)
     to_ms = int(time.time() * 1000)
     body = build_search_body(args.query, to_ms - window, to_ms,
-                             args.limit, ecfg["dataViewId"])
+                             args.limit, ecfg["dataView"])
     fn = lambda ck: kbn_request(ecfg["kibana"], SEARCH_PATH,
-                                cookie=ck, body=body)
+                                cookie=ck, body=body)[:2]
     _, data = request_with_relogin(fn, args.env, ecfg)
     rows = parse_hits(data)
     if args.json:
-        print(fmt_jsonl(rows))
+        if rows:
+            print(fmt_jsonl(rows))
+        else:
+            print("无匹配日志", file=sys.stderr)  # stdout 保持纯净便于管道
     else:
         print(fmt_rows(rows, highlight=args.query or ""))
     return 0
@@ -357,9 +373,9 @@ def menu_loop() -> int:
         window = parse_last(last)
         to_ms = int(time.time() * 1000)
         body = build_search_body(kql, to_ms - window, to_ms, 200,
-                                 ecfg["dataViewId"])
+                                 ecfg["dataView"])
         fn = lambda ck: kbn_request(ecfg["kibana"], SEARCH_PATH,
-                                    cookie=ck, body=body)
+                                    cookie=ck, body=body)[:2]
         try:
             _, data = request_with_relogin(fn, env, ecfg)
             print(fmt_rows(parse_hits(data), highlight=kql))
