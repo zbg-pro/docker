@@ -1,0 +1,10 @@
+{
+  "dev": {
+    "kibana": "https://zh-kibana.dev.bitv-ex.com",
+    "dataViewId": "51c9e296-d3fc-486d-8dcb-76604202b8c2"
+  },
+  "prod": {
+    "kibana": "",
+    "dataViewId": ""
+  }
+}
