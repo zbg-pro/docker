@@ -1,0 +1,127 @@
+# -*- coding: utf-8 -*-
+"""HTTP 层单元测试: 登录/cookie 缓存/401 重登/连接失败"""
+import json
+import os
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import kibana
+
+
+class MockKbn(BaseHTTPRequestHandler):
+    """本地 mock Kibana: 校验 xsrf 头与登录体, 按 cookie 判定鉴权"""
+    login_count = 0  # 登录端点被调用次数, 测试间重置
+
+    def log_message(self, *args):  # 静默访问日志
+        pass
+
+    def _read_body(self):
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        raw = self.rfile.read(n) if n else b"{}"
+        try:
+            return json.loads(raw)
+        except Exception:
+            return {}
+
+    def _reply(self, code, obj=b"{}"):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(obj)
+
+    def do_POST(self):
+        if self.path == "/internal/security/login":
+            MockKbn.login_count += 1
+            if self.headers.get("kbn-xsrf") != "true":
+                self._reply(400)
+                return
+            body = self._read_body()
+            if body.get("username") == "u" and body.get("password") == "p":
+                self.send_response(200)
+                self.send_header("Set-Cookie", "sid=mock_sid; Path=/; HttpOnly")
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b"{}")
+            else:
+                self._reply(401)
+        else:
+            self._reply(404)
+
+    def do_GET(self):
+        if self.path == "/api/features":
+            if "sid=mock_sid" in self.headers.get("Cookie", ""):
+                self._reply(200)
+            else:
+                self._reply(401)
+        else:
+            self._reply(404)
+
+
+class TestAuth(unittest.TestCase):
+    def setUp(self):
+        MockKbn.login_count = 0
+        self.tmp = tempfile.mkdtemp()
+        self._orig_cache = kibana.CACHE_DIR
+        kibana.CACHE_DIR = self.tmp  # 缓存路径重定向到临时目录
+        self.server = HTTPServer(("127.0.0.1", 0), MockKbn)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.cfg = {"kibana": self.base, "dataViewId": "d",
+                    "username": "u", "password": "p"}
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        kibana.CACHE_DIR = self._orig_cache
+
+    def test_login_ok(self):
+        """登录返回 sid cookie 且请求体/xsrf 头正确送达"""
+        cookie = kibana.login(self.base, "u", "p")
+        self.assertEqual(cookie, "sid=mock_sid")
+        self.assertEqual(MockKbn.login_count, 1)
+
+    def test_login_bad_password(self):
+        """密码错误返回 401 → SystemExit"""
+        with self.assertRaises(SystemExit):
+            kibana.login(self.base, "u", "wrong")
+
+    def test_ensure_cookie_cache_roundtrip(self):
+        """首次登录写缓存; 二次调用走缓存不再触发登录"""
+        c1 = kibana.ensure_cookie("dev", self.cfg)
+        self.assertEqual(c1, "sid=mock_sid")
+        self.assertTrue(os.path.exists(
+            os.path.join(self.tmp, "dev.cookie")))
+        c2 = kibana.ensure_cookie("dev", self.cfg)
+        self.assertEqual(c2, "sid=mock_sid")
+        self.assertEqual(MockKbn.login_count, 1)  # 仅首次登录一次
+
+    def test_relogin_once_on_401(self):
+        """fn 恒 401 → 只重登一次后报凭据无效, 不循环"""
+        kibana.ensure_cookie("dev", self.cfg)  # 预置有效缓存, 计数=1
+        MockKbn.login_count = 0  # 归零, 只统计重登
+        calls = []
+
+        def fn(cookie):
+            calls.append(cookie)
+            return 401, {}
+
+        with self.assertRaises(SystemExit):
+            kibana.request_with_relogin(fn, "dev", self.cfg)
+        self.assertEqual(len(calls), 2)  # 原始调用 + 重登后重试
+        self.assertEqual(MockKbn.login_count, 1)  # 恰好重登一次
+
+    def test_connection_timeout(self):
+        """连接不可达 → SystemExit 文案含网络/VPN 提示, 不挂死"""
+        dead = HTTPServer(("127.0.0.1", 0), MockKbn)
+        port = dead.server_address[1]
+        dead.server_close()  # 拿到端口即关闭, 保证连接被拒
+        cfg = dict(self.cfg, kibana=f"http://127.0.0.1:{port}")
+        with self.assertRaises(SystemExit) as ctx:
+            kibana.ensure_cookie("dev", cfg)
+        self.assertIn("网络", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()
