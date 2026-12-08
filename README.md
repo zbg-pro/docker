@@ -8,6 +8,7 @@ vfund 本地运维环境编排与排障工具集。
 | --- | --- |
 | `jvm/` | JVM 内存泄漏排查手册、自动化采集工具（`memleak/` 支持 k8s 与本地进程采集，`analyzer.py` 生成报告，`mcp_server.py` 供 AI 调用） |
 | `autostart-manager/` | 基于 Electron 的「开机自启动管家」桌面工具（macOS） |
+| `reranker/` | BAAI/bge-reranker-v2-m3 重排服务（CPU 推理，`POST /rerank`，端口 7997） |
 | `redis/` | Redis 单机容器编排脚本（`docker-compose.yml` + `install/start/stop/restart/status/remove`）及 `web-client` 运维前端 |
 | `dubbo-admin.sh` | 启停 dubbo-admin 容器（镜像自 `dubbo-admin/` 目录构建，该目录不随仓库分发） |
 | `install-ktool.sh` | 安装 `kubectl` 快捷封装脚本 |

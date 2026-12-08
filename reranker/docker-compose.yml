@@ -1,0 +1,27 @@
+services:
+  reranker:
+    build: .
+    container_name: bge-reranker
+    ports:
+      - "7997:7997"
+    environment:
+      MODEL_ID: BAAI/bge-reranker-v2-m3
+      HF_HOME: /models
+      HF_ENDPOINT: https://hf-mirror.com
+      MAX_LENGTH: "512"
+      BATCH_SIZE: "8"
+      # 首次下载模型走本机 Clash 代理（hf-mirror 直连不稳时保留此项）
+      HTTPS_PROXY: http://host.docker.internal:7890
+      HTTP_PROXY: http://host.docker.internal:7890
+      NO_PROXY: localhost,127.0.0.1
+    volumes:
+      - ./models:/models
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:7997/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+    restart: unless-stopped
